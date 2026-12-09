@@ -1,0 +1,8 @@
+{
+  "dataRoot": "..",
+  "model": "sonnet",
+  "comparisonModel": "opus",
+  "batchSize": 5,
+  "maxPromptChars": 150000,
+  "downloadDelaySeconds": 5
+}

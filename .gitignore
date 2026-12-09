@@ -1,0 +1,6 @@
+.collected-wisdom.lock
+**/.pipeline/staging/
+**/.pipeline/backup/
+**/.pipeline/journal.json
+**/.pipeline/tmp/
+.DS_Store

@@ -1,0 +1,143 @@
+# Collected wisdom engine
+
+Maintain a source-attributed knowledge folder for each YouTube channel. New episodes update concepts, a cheatsheet, patterns, and a glossary. Dated reports explain what was added, refined, repeated, contradicted, or explicitly revised relative to the collected corpus.
+
+The updater lives in `.engine/` inside the knowledge repository. Its content lives in the [parent directory](../index.md). Code and knowledge share one Git repository. Everything is Markdown and JSON. There is no database, embedding service, dashboard, or Node package dependency.
+
+## Start here
+
+```sh
+node src/cli.mjs status
+node src/cli.mjs search insulin resistance
+node src/cli.mjs validate
+```
+
+Each source index links to its latest report and all previous reports. Each concept links to contributing episodes. Each claim links to a timestamp in its source video.
+
+An agent can read `../index.md`, choose a source, follow its topic map, and cite the underlying episodes. No agent skill needs to be installed to query the folders.
+
+## Updating
+
+An update has two steps. Sync discovers new items and fetches their transcripts; it makes no model calls. Processing sends each queued item to the model and needs agreement first.
+
+```sh
+node src/cli.mjs sync                    # fetch new transcripts only
+node src/cli.mjs update                  # sync, show the queue, ask before processing
+node src/cli.mjs update --yes            # sync, then process without asking
+node src/cli.mjs update my-source        # one source
+node src/cli.mjs update --limit 10       # process at most ten queued items in total
+node src/cli.mjs report                  # make a local report now; no model calls
+node src/cli.mjs due                     # scheduled sync and reports; no model calls
+node src/cli.mjs retry my-source         # requeue failed or inaccessible selections
+node src/cli.mjs retry my-source VIDEO_ID       # retry one selected item
+```
+
+`update` prints the number of items ready for processing for each source, with titles. In a terminal it asks `Process these N items now? [y/N]`. Without a terminal, for example when an agent runs it, it stops after the list; run it again with `--yes` after the user agrees.
+
+Processing runs in batches of `batchSize` items. Each batch is extracted, synthesized, published, and committed before the next batch starts. There are no spending limits: the queue can be long, and a run continues until the queue is empty or the model becomes unavailable.
+
+When the model cannot serve a request (a subscription usage limit, an outage, a CLI failure), the run stops with status `paused`. Finished batches stay published. Finished extractions from the interrupted batch stay cached. No item is marked as failed. The next `update` continues with the remaining items and repeats no finished work. `status` shows `readyForProcessing` and the last `warning` for each source. The updater never switches to another provider.
+
+`retry` only changes the queue. Run `update` afterwards. Normal transient failures and missing captions retry after 24 hours. Members-only videos remain marked unavailable until explicitly retried. The updater does not use browser cookies or attempt to obtain restricted content. When YouTube blocks downloads (HTTP 429 or a sign-in check), sync stops for all sources; run it again later.
+
+`--root PATH` selects another knowledge directory. `--no-commit` suppresses the automatic content commits. `--force` includes a disabled source in a manual run. There is no automatic archive expansion: older uploads excluded during bootstrap remain excluded, and increasing `bootstrapItems` after initialization does not select them. Use `backfill` for that.
+
+## Schedule
+
+Each source's `source.json` declares `ingestEveryHours` and `reportEveryDays`. The defaults are a daily sync and reports every seven days. Reports accumulate changes since the preceding report. They are local files; no email or messaging service is involved.
+
+One macOS LaunchAgent calls `due` hourly:
+
+```sh
+node src/cli.mjs schedule install
+node src/cli.mjs schedule status
+node src/cli.mjs schedule remove
+```
+
+The scheduled job never calls the model. It syncs transcripts and writes due reports, so new items wait in the queue until someone runs `update` and agrees. The job runs while this macOS account is logged in. A sleeping or powered-off Mac cannot sync; the next invocation checks elapsed time. Logs are in `.runtime/scheduler.log` and `.runtime/scheduler.error.log`. To pause one source, set its `enabled` field to `false`. To pause all, remove the schedule. Knowledge is retained.
+
+`settings.json` controls the knowledge path, models, batch size, input size, and download delay. Extraction and concept synthesis use Sonnet. Independent novelty comparison uses Opus with high reasoning effort, with topic names withheld from that comparison. The existing authenticated Claude CLI supplies model access. Defaults:
+
+| Setting | Default |
+|---|---:|
+| `batchSize`: items per publish-and-commit batch | 5 |
+| `maxPromptChars`: model input | 150,000 characters |
+| `downloadDelaySeconds` | 5 |
+| `bootstrapItems` (per source): initial scope | 5 newest long-form uploads |
+
+## Folder layout
+
+```text
+collected-wisdom/
+  AGENTS.md
+  CLAUDE.md
+  .engine/                    # updater, settings, tests, and local runtime
+  index.md
+  my-source/
+    source.json
+    index.md
+    cheatsheet.md
+    patterns.md
+    glossary.md
+    concepts/<stable-topic-id>.md
+    episodes/<youtube-id>.md
+    reports/<timestamp>.md
+    raw/<youtube-id>.md
+    .pipeline/
+      state.json
+      knowledge.json
+      last-run.json
+      transcripts/<youtube-id>.json
+      extractions/<youtube-id>.json
+```
+
+`raw` and the structured transcripts retain source material. Extractions preserve quoted evidence, timestamps, speaker labels, claim kinds, and topic assignments. `knowledge.json` holds the published concept state, all processed episodes, and immutable report records. Human-readable files are generated from it. Edit channel configuration directly; do not hand-edit generated pages because the next publication regenerates them.
+
+The cheatsheet keeps at most 12 reference items and links to all topics. Patterns include only methods supported by the sources. The glossary groups terms while preserving differences in source meanings. News summaries carry source dates. No procedure is invented merely to fill an empty patterns file.
+
+## What counts as new
+
+Every incoming claim is compared with earlier published evidence for its topic and related topics. Small corpora of at most 50 historical claims are compared in full. Larger corpora include the topic's complete evidence plus up to 20 related historical claims retrieved by text overlap. The comparison IDs are retained in each update record. New means no equivalent was found in that comparison, not proof of novelty across every uncollected or unretrieved source. A claim can be new, a refinement, repeated material, a contradiction, or an explicit revision. Initial samples are labeled baselines.
+
+Contradictions preserve both sides. A later upload does not automatically supersede an earlier one. Revision requires an explicit change by the same speaker. A quotation is checked against the transcript; timestamps are corrected only when the exact passage has a unique location. Quoted passages may span an artificial paragraph boundary. Synthesized blocks must reference known claims within their topic. Each new claim receives exactly one change classification.
+
+These checks establish source locations and structural consistency. They do not independently fact-check the speaker or prove that every synthesis is semantically correct. Health claims remain the speaker's attributed teaching, not independently verified medical guidance. Auto-captions can mishear names and technical terms. Review important claims in the linked video.
+
+## Failure recovery
+
+The knowledge root has a single-writer lock shared by update, status, validation, and search. A live process blocks overlapping commands. A dead process's lock is reclaimed at the next invocation.
+
+Publications are generated and link-validated in staging. A recovery journal and backups protect the previous publication during file promotion. A caught failure restores old files immediately; an interrupted process is recovered before the next command. Videos become processed only when their knowledge is published. CLI readers use the same lock. Direct filesystem readers should avoid the short promotion window.
+
+The updater retains raw transcripts and successful extractions across failures. Model result diagnostics live in the updater's ignored `.runtime/model-results/`. Usage-limit notices, invalid JSON, fabricated quotations, and unknown citations do not become knowledge. One bounded model correction is attempted for invalid extraction or synthesis output.
+
+A discovery window with no overlap flags a persistent coverage gap. The default window is 30 uploads. If the updater has been offline long enough to miss more than that, investigate and recover the omitted IDs before clearing `.pipeline/state.json`'s `discoveryGap`. The flag never clears merely because a later run overlaps with the newly seen videos.
+
+## Verify quotations
+
+`quotes [file]` reads a draft answer from a file or stdin, pairs its quotation marks, and searches every `raw/` transcript for each quotation. Matching ignores case, punctuation, and spacing, because captions split words unpredictably. Fragments separated by an ellipsis must all occur in one transcript and in order. Quotations under four words are skipped. The command exits with status 1 when a quotation is not found, which catches paraphrases in quotation marks, invented connecting words, and reordered fragments.
+
+## Backfill older uploads
+
+`backfill <source> --limit N` discovers the source catalog beyond the current window and queues the next N unprocessed uploads, newest first: any `outside-bootstrap` videos are promoted before older uploads are added. It makes no model calls. Run `update <source>` afterwards to fetch and process the queue. Videos queued this way carry `backfilledAt` in `state.json`. Repeat the command to reach further back.
+
+## Source adapters
+
+Everything specific to where content comes from lives in one adapter under `src/sources/`. An adapter supplies `discover`, `fetchItem`, `validateConfig`, `classifyFailure`, and the citation helpers `locatorLabel`, `citeUrl`, `itemUrl`, `linkLabel`, and `externalLink`; register it in `src/sources/index.mjs`. `fetchItem` returns `{ id, title, published, url, channelId, paragraphs: [{ start, text }] }`, where `start` is the locator a citation points to: seconds for video, and a page or section number for documents. Queueing, extraction, synthesis, reports, and rendering are shared.
+
+## Add a source
+
+Create a folder under the knowledge root and a `source.json` file. Copy only the configuration structure from an existing source, then set `slug`, `type`, `name`, `url`, `focus`, and `scopeNote`. `type` selects the adapter; `youtube` is the only one so far. The slug must match the folder name. Choose `teaching`, `news`, or `mixed`; this sets context, while individual claims receive their own classification. Set `bootstrapItems` before the first update and keep it within `discoveryWindow`.
+
+Run a small manual update and inspect its report before leaving it enabled for scheduled processing. The shared scheduler discovers configured folders automatically. No per-channel job or copied updater code is needed.
+
+## Development
+
+Requires Node 24+, Git, yt-dlp, and an authenticated Claude CLI. Paths can be overridden with `YTDLP_BIN` and `CLAUDE_BIN`. The scheduler records the current Node executable's absolute path and supplies a PATH containing Homebrew and `~/.local/bin`. Reinstall the job after cloning or moving the project, or replacing that Node installation. Scheduler registration and Claude authentication are local to each machine. The ignored `.runtime/` folder holds logs and diagnostics; these are retained on this machine but are not synced through Git. Run scheduled ingestion on one machine to avoid concurrent Git updates.
+
+```sh
+npm test
+npm run check
+```
+
+Tests use local fixtures and make no model or YouTube requests. They cover scope stability, retries, discovery gaps, rolling captions, source validation, zero-model sync, pause and resume, incremental synthesis, report cadence, idempotency, publication recovery, and locks. Work on main; do not create worktrees.

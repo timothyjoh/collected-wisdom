@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "purpose": "Channels to collect later. The agent names a selected channel from this list when the collection cannot answer a question. The updater does not read this file.",
+  "channels": [
+    {
+      "key": "@hubermanlab",
+      "name": "Huberman Lab",
+      "url": "https://www.youtube.com/@hubermanlab",
+      "platform": "youtube",
+      "handle": "@hubermanlab",
+      "categories": ["health", "neuroscience"],
+      "selection_status": "selected",
+      "scrape_status": "not_started",
+      "notes": "Long interviews. Distinguish the host from guests."
+    },
+    {
+      "key": "@anthropic-ai",
+      "name": "Anthropic",
+      "url": "https://www.youtube.com/@anthropic-ai",
+      "platform": "youtube",
+      "handle": "@anthropic-ai",
+      "categories": ["ai"],
+      "selection_status": "selected",
+      "scrape_status": "not_started",
+      "notes": "Product announcements and research talks. Keep publication dates."
+    },
+    {
+      "key": "@lexfridman",
+      "name": "Lex Fridman",
+      "url": "https://www.youtube.com/@lexfridman",
+      "platform": "youtube",
+      "handle": "@lexfridman",
+      "categories": ["ai", "science", "interviews"],
+      "selection_status": "candidate",
+      "scrape_status": "not_started",
+      "notes": "Very long episodes. Start with a small bootstrapItems value."
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "collected-wisdom",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Maintain source-attributed knowledge folders and reports for a chosen set of experts.",
+  "engines": { "node": ">=24" },
+  "bin": { "collected-wisdom": "./src/cli.mjs" },
+  "scripts": { "test": "node --test test/*.test.mjs", "check": "node --check src/cli.mjs", "status": "node src/cli.mjs status" }
+}
