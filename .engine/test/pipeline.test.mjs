@@ -158,3 +158,22 @@ test('the delay between fetches is jittered between 50% and 150% and is not spen
   assert.equal(waits.length, 2);
   assert(waits.every(ms => ms >= 1000 && ms <= 3000));
 });
+
+test('citations dropped during synthesis are logged and recorded in last-run.json, and the publication stays valid', async t => {
+  const { dir, settings, config } = setup(t), lines = [];
+  writeJson(path.join(dir, 'source.json'), { ...config, bootstrapItems: 2 });
+  // Synthesis always adds a guidance block that cites a claim outside the concept's evidence.
+  // Correction prompts append text after the Groups JSON; the fixture answers from the original request.
+  const stray = async p => { const r = await fakeAsk(p.split('\nYour ')[0]); if (p.includes('Groups: ')) for (const c of r.concepts) c.guidance.push({ text: 'Unsupported advice.', refs: ['zzzzzzzzzzz:c9'] }); return r; };
+  const deps = fixtureDeps(ids(2), stray);
+  await syncSource(dir, settings, { commit: false, log: () => {} }, deps);
+  const result = await processSource(dir, settings, { commit: false, log: l => lines.push(l) }, deps);
+  assert.deepEqual([result.status, result.added], ['ok', 2]);
+  assert.equal(result.droppedCitations.length, 1);
+  assert.deepEqual(result.droppedCitations[0].claimIds, ['zzzzzzzzzzz:c9']);
+  assert.equal(result.droppedCitations[0].droppedStatements[0].text, 'Unsupported advice.');
+  assert.deepEqual([...result.droppedCitations[0].episodes].sort(), ids(2).sort());
+  assert.deepEqual(readJson(path.join(dir, '.pipeline/last-run.json')).droppedCitations, result.droppedCitations);
+  assert(lines.some(l => /dropped out-of-scope citations in evidence-comparison: zzzzzzzzzzz:c9; removed 1 statement/.test(l)));
+  assert.equal(validateSource(dir).errors, 0);
+});

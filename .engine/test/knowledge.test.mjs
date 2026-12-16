@@ -46,7 +46,7 @@ test('baseline comparison is established without accepting invented historical r
   assert.deepEqual(result[0].changes[0].prior, []);
   assert.equal(result[0].changes[0].explanation, 'A source statement.');
 });
-test('invalid synthesis gets one correction attempt and never a third call', async () => {
+test('a synthesis defect other than out-of-scope citations gets one correction attempt and never a third call', async () => {
   const group = { id: 'topic', evidence: [{ id: 'v:c1', statement: 'Source statement.' }], newClaimIds: ['v:c1'] };
   let calls = 0;
   const result = await synthesize([group], async () => { calls++; const r = conceptResult([group]); if (calls === 1) r.concepts[0].overview[0].refs = []; return r; });
@@ -70,4 +70,35 @@ test('a new topic can detect a repeated claim already stored under another topic
   assert.equal(next.updates[1].changes[0].kind, 'refinement');
   assert(next.concepts['decision-methods'].evidenceIds.includes('aaaaaaaaaaa:c1'));
   assert(next.updates[1].comparisons[0].evidenceIds.includes('aaaaaaaaaaa:c1'));
+});
+
+// Out-of-scope citations: a claim ID that exists elsewhere but is not in this concept's group evidence.
+const scopedGroup = () => ({ id: 'topic', evidence: [{ id: 'v:c1', statement: 'Source statement.' }], newClaimIds: ['v:c1'] });
+const citing = (group, { overview = ['v:c1'], guidance = null } = {}) => {
+  const r = conceptResult([group]);
+  r.concepts[0].overview = [{ text: 'Speaker One compares evidence.', refs: overview }];
+  if (guidance) r.concepts[0].guidance = [{ text: 'Speaker One recommends a step.', refs: guidance }];
+  return r;
+};
+test('out-of-scope citations get a second correction that names the stray IDs and the allowed IDs', async () => {
+  const group = scopedGroup(), prompts = [], dropped = [];
+  const result = await synthesize([group], async p => { prompts.push(p); return prompts.length < 3 ? citing(group, { overview: ['v:c1', 'other:c9'] }) : citing(group); }, dropped);
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[2], /topic: remove \["other:c9"\]; allowed IDs are \["v:c1"\]/);
+  assert.deepEqual(result[0].overview[0].refs, ['v:c1']);
+  assert.deepEqual(dropped, [], 'nothing is dropped when the correction succeeds');
+});
+test('out-of-scope citations that survive both corrections are dropped, with any statement they leave unsupported', async () => {
+  const group = scopedGroup(), dropped = [];
+  let calls = 0;
+  const result = await synthesize([group], async () => { calls++; return citing(group, { overview: ['v:c1', 'other:c9'], guidance: ['other:c8'] }); }, dropped);
+  assert.equal(calls, 3);
+  assert.deepEqual(result[0].overview.map(b => b.refs), [['v:c1']], 'the supported statement keeps its valid citation');
+  assert.deepEqual(result[0].guidance, [], 'a statement with no remaining citation is removed');
+  assert.deepEqual(dropped, [{ concept: 'topic', claimIds: ['other:c9', 'other:c8'], droppedStatements: [{ field: 'guidance', text: 'Speaker One recommends a step.' }] }]);
+});
+test('a concept left with no supported overview after dropping citations rejects the batch', async () => {
+  const group = scopedGroup(), dropped = [];
+  await assert.rejects(() => synthesize([group], async () => citing(group, { overview: ['other:c9'] }), dropped), /still invalid after dropping out-of-scope citations: Concept needs a cited overview/);
+  assert.deepEqual(dropped, [], 'a rejected batch records no drops');
 });

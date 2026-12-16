@@ -133,6 +133,7 @@ export async function processSource(dir, settings, options = {}, deps = {}) {
   const queue = readyItems(dir, state, initial, now).slice(0, options.limit ?? Infinity);
   const progress = options.progress || { done: 0, total: queue.length };
   let knowledge = initial, added = 0, failure = null;
+  const droppedCitations = [];
   for (let i = 0; i < queue.length && !failure; i += settings.batchSize) {
     const episodes = [];
     try {
@@ -160,7 +161,12 @@ export async function processSource(dir, settings, options = {}, deps = {}) {
       }
       if (episodes.length) {
         log(`${config.slug}: comparing ${episodes.length} episodes with ${Object.keys(knowledge.episodes).length} published episodes`);
-        const next = await foldIn(knowledge, episodes, ask, settings.maxPromptChars);
+        const dropped = [];
+        const next = await foldIn(knowledge, episodes, ask, settings.maxPromptChars, dropped);
+        for (const d of dropped) {
+          log(`${config.slug}: dropped out-of-scope citations in ${d.concept}: ${d.claimIds.join(', ')}${d.droppedStatements.length ? `; removed ${d.droppedStatements.length} statement(s) left without a citation` : ''}`);
+          droppedCitations.push({ ...d, episodes: episodes.map(e => e.id) });
+        }
         retainSourcedMethods(next);
         for (const id of Object.keys(next.episodes)) if (state.items[id]) state.items[id].status = 'processed';
         publishState(dir, next, state, config, deps);
@@ -174,7 +180,7 @@ export async function processSource(dir, settings, options = {}, deps = {}) {
   if (knowledge === initial) { knowledge = structuredClone(initial); retainSourcedMethods(knowledge); }
   const reportAdded = publishState(dir, knowledge, state, config, deps, { force: options.report === true });
   const paused = failure?.code === 'MODEL_UNAVAILABLE';
-  const result = { slug: config.slug, status: !failure ? 'ok' : paused ? 'paused' : 'deferred', added, remaining: readyItems(dir, state, knowledge, now).length, episodes: Object.keys(knowledge.episodes).length, concepts: Object.keys(knowledge.concepts).length, report: reportAdded ? `reports/${knowledge.reports.at(-1).id}.md` : null, error: failure?.message, haltAll: paused };
+  const result = { slug: config.slug, status: !failure ? 'ok' : paused ? 'paused' : 'deferred', added, remaining: readyItems(dir, state, knowledge, now).length, episodes: Object.keys(knowledge.episodes).length, concepts: Object.keys(knowledge.concepts).length, report: reportAdded ? `reports/${knowledge.reports.at(-1).id}.md` : null, droppedCitations, error: failure?.message, haltAll: paused };
   writeJson(path.join(dir, '.pipeline/last-run.json'), { ...result, at: iso() });
   if (options.commit !== false) await commitSource(dir);
   return result;
