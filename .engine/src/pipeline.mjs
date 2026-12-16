@@ -148,7 +148,7 @@ export async function processSource(dir, settings, options = {}, deps = {}) {
             // Recheck cached quotations against the immutable transcript on every fold-in.
             validateExtraction({ ...episode, claims: episode.claims.map(c => ({ ...c, id: c.id.split(':').at(-1) })) }, transcript);
           } else {
-            episode = await extract(transcript, topicCatalog(knowledge, episodes), ask, config.scopeNote);
+            episode = await extract(transcript, topicCatalog(knowledge, episodes), ask, config.scopeNote, settings.maxPromptChars);
             writeJson(cache, episode);
           }
           episodes.push(episode);

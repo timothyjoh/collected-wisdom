@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { validateExtraction, validateConcepts, emptyKnowledge, foldIn, synthesize, retainSourcedMethods } from '../src/knowledge.mjs';
+import { validateExtraction, validateConcepts, emptyKnowledge, foldIn, synthesize, retainSourcedMethods, topicCatalog, fitCatalog, extract, CATALOG_SCOPE_CHARS, CORRECTION_RESERVE_CHARS } from '../src/knowledge.mjs';
 import { setup, transcript, extractionValue, conceptResult, fakeAsk } from './helpers.mjs';
 
 test('fabricated evidence fails; unique exact evidence can correct a timestamp', () => {
@@ -101,4 +101,43 @@ test('a concept left with no supported overview after dropping citations rejects
   const group = scopedGroup(), dropped = [];
   await assert.rejects(() => synthesize([group], async () => citing(group, { overview: ['other:c9'] }), dropped), /still invalid after dropping out-of-scope citations: Concept needs a cited overview/);
   assert.deepEqual(dropped, [], 'a rejected batch records no drops');
+});
+
+// A catalog with `n` topics, each with a full-length scope. Topic 'relevant' shares words with the fixture transcript.
+const bigCatalog = n => [{ id: 'relevant', title: 'Evidence comparison', scope: 'Compare the evidence before changing a decision; careful analysis.' }, ...Array.from({ length: n }, (_, i) => ({ id: `t${i}`, title: `Unrelated topic ${i}`, scope: 'x'.repeat(CATALOG_SCOPE_CHARS) }))];
+test('the topic catalog carries each title and at most 200 characters of its summary', () => {
+  const k = emptyKnowledge();
+  k.concepts.long = { id: 'long', title: 'Long topic', overview: [{ text: 'a'.repeat(900), refs: ['v:c1'] }, { text: 'b'.repeat(900), refs: ['v:c1'] }] };
+  const [entry] = topicCatalog(k);
+  assert.deepEqual([entry.id, entry.title, entry.scope.length], ['long', 'Long topic', CATALOG_SCOPE_CHARS]);
+});
+test('fitCatalog keeps the whole catalog when it fits and trims step by step when it does not', () => {
+  const tr = transcript(), topics = bigCatalog(50), size = x => JSON.stringify(x).length;
+  assert.equal(fitCatalog(topics, tr, size(topics)).level, 'full');
+  const scoped = fitCatalog(topics, tr, size(topics) - 500);
+  assert.equal(scoped.level, 'relevant-scopes');
+  assert.equal(scoped.topics[0].id, 'relevant', 'the most relevant topic comes first and keeps its scope');
+  assert.ok(scoped.topics[0].scope);
+  assert.equal(scoped.topics.length, topics.length, 'no topic is lost while titles still fit');
+  assert(size(scoped.topics) <= size(topics) - 500);
+  const titlesBudget = size(topics.map(t => ({ id: t.id, title: t.title })));
+  const titles = fitCatalog(topics, tr, titlesBudget);
+  assert.deepEqual([titles.level, titles.topics.length], ['titles', topics.length]);
+  assert(titles.topics.every(t => !('scope' in t)));
+  const few = fitCatalog(topics, tr, 400);
+  assert.equal(few.level, 'relevant-titles');
+  assert.equal(few.topics[0].id, 'relevant', 'the least relevant topics are dropped first');
+  assert(size(few.topics) <= 400 && few.dropped > 0);
+});
+test('an extraction whose catalog would overflow maxPromptChars is trimmed and sent, not deferred', async () => {
+  const maxChars = 150000, topics = bigCatalog(700), tr = transcript();
+  assert(JSON.stringify(topics).length > maxChars, 'the untrimmed catalog alone is over the limit');
+  let sent = null;
+  const episode = await extract(tr, topics, async p => { sent = p; return extractionValue(); }, 'Test scope', maxChars);
+  assert.equal(episode.claims.length, 1);
+  assert(sent.length <= maxChars - CORRECTION_RESERVE_CHARS, `prompt ${sent.length} leaves room for a correction`);
+  assert.match(sent, /"id":"relevant","title":"Evidence comparison","scope":"Compare the evidence/);
+  let unlimited = null;
+  await extract(tr, bigCatalog(3), async p => { unlimited = p; return extractionValue(); }, 'Test scope');
+  assert.match(unlimited, /"id":"t2","title":"Unrelated topic 2","scope":"x/, 'without a limit the catalog is sent whole');
 });
