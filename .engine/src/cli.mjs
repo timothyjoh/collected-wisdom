@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJson, writeJson, lock, recover } from './storage.mjs';
 import { sourceDirs, sourceConfig, adapterFor } from './sources/index.mjs';
-import { syncSource, processSource, reportSource, readyFor, validateSource } from './pipeline.mjs';
+import { syncSource, processSource, reportSource, readyFor, validateSource, activeFetchBlock } from './pipeline.mjs';
 import { queueBackfill } from './queue.mjs';
 
 const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -18,7 +18,7 @@ try {
   if (limit !== null && (!Number.isInteger(limit) || limit <= 0 || limit > 100)) throw new Error('--limit must be between 1 and 100');
   const options = { limit, report: flag('--report'), force: flag('--force'), commit: !flag('--no-commit'), yes: flag('--yes') };
   if (action === 'help' || action === '--help') {
-    console.log('collected-wisdom update [source] [--limit N] [--yes] [--report]   (sync, show the queue, then process after agreement)\ncollected-wisdom sync [source]   (fetch new transcripts; no model calls)\ncollected-wisdom due   (scheduled sync and reports; no model calls)\ncollected-wisdom report [source]\ncollected-wisdom retry <source> [video-id]\ncollected-wisdom backfill <source> --limit N\ncollected-wisdom status\ncollected-wisdom validate [source]\ncollected-wisdom search <words>\ncollected-wisdom quotes [file]   (verify quotations in a draft answer; reads stdin without a file)\ncollected-wisdom schedule install|status|remove\n\nOptions: --root PATH, --no-commit, --yes (process without asking), --force (include disabled source). Only backfill expands the archive scope; it queues older uploads for the next update.');
+    console.log('collected-wisdom update [source] [--limit N] [--yes] [--report]   (sync, show the queue, then process after agreement)\ncollected-wisdom sync [source]   (fetch new transcripts; no model calls)\ncollected-wisdom due   (scheduled sync and reports; no model calls)\ncollected-wisdom report [source]\ncollected-wisdom retry <source> [video-id]\ncollected-wisdom backfill <source> --limit N\ncollected-wisdom status\ncollected-wisdom validate [source]\ncollected-wisdom search <words>\ncollected-wisdom quotes [file]   (verify quotations in a draft answer; reads stdin without a file)\ncollected-wisdom schedule install|status|remove\n\nOptions: --root PATH, --no-commit, --yes (process without asking), --force (include disabled source; ignore a YouTube cooldown). Only backfill expands the archive scope; it queues older uploads for the next update.');
   } else if (action === 'schedule') {
     const { schedule } = await import('./schedule.mjs');
     console.log(await schedule(args[0] || 'status', projectDir));
@@ -48,7 +48,7 @@ try {
         for (const dir of dirs) {
           const config = sourceConfig(dir), file = path.join(dir, '.pipeline/state.json'), state = readJson(file, { items: {} });
           if (!state.initializedAt) throw new Error(`Run update ${slug} once before backfilling`);
-          const catalog = await adapterFor(config).discover(config, Object.keys(state.items).length + limit);
+          const catalog = await adapterFor(config).discover(config, Object.keys(state.items).length + limit, settings);
           if (state.identity && state.identity !== catalog.identity) throw new Error('Source identity changed; refusing to mix sources');
           const queued = queueBackfill(state, catalog.items, limit);
           writeJson(file, state);
@@ -62,9 +62,10 @@ try {
         if (action !== 'report') for (const dir of dirs) {
           const r = await guarded(dir, () => syncSource(dir, settings, { ...base, dueOnly: action === 'due' }));
           if (!r) continue;
-          console.log(`${r.slug}: ${r.status}${r.status === 'disabled' ? '' : `, ${r.fetched} new transcripts, ${r.ready} items ready for processing`}${r.error ? ` (${r.error})` : ''}`);
+          console.log(`${r.slug}: ${r.status}${['disabled', 'rate-limited'].includes(r.status) ? '' : `, ${r.fetched} new transcripts, ${r.ready} items ready for processing`}${r.waiting ? `, ${r.waiting} still waiting for a transcript` : ''}${r.error ? ` (${r.error})` : ''}`);
           if (r.status === 'sync-failed') process.exitCode = 1;
-          if (r.haltAll) { console.log('The provider is blocking downloads. Sync stopped for all sources; run it again later.'); break; }
+          // A rate limit is an expected state for an unattended job, not an error: the items stay queued.
+          if (r.haltAll) { console.log(`YouTube is limiting downloads. Sync stopped for all sources; queued items stay pending, and the first run after ${r.until} continues.`); break; }
         }
         if (action === 'update') {
           // Step 2: show the queue and wait for agreement before any model call.
@@ -107,6 +108,8 @@ try {
       } else if (action === 'validate') {
         for (const dir of dirs) console.log(JSON.stringify(validateSource(dir)));
       } else if (action === 'status') {
+        const block = activeFetchBlock(settings);
+        if (block) console.log(JSON.stringify({ fetchBlocked: block.kind, since: block.at, until: block.until, source: block.source }));
         for (const dir of dirs) {
           const c = sourceConfig(dir), s = readJson(path.join(dir, '.pipeline/state.json'), {}), k = readJson(path.join(dir, '.pipeline/knowledge.json'), { episodes: {}, concepts: {}, reports: [] });
           console.log(JSON.stringify({ source: c.slug, enabled: c.enabled, episodes: Object.keys(k.episodes).length, concepts: Object.keys(k.concepts).length, lastAttempt: s.lastAttemptAt, lastSuccess: s.lastSuccessAt, lastError: s.lastError, discoveryGap: s.discoveryGap, pending: Object.values(s.items || {}).filter(v => ['pending', 'failed', 'no-captions'].includes(v.status)).length, readyForProcessing: readyFor(dir).items.length, warning: s.runWarning, report: k.reports.at(-1)?.at }));

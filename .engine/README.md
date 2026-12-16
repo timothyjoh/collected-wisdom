@@ -38,9 +38,32 @@ Processing runs in batches of `batchSize` items. Each batch is extracted, synthe
 
 When the model cannot serve a request (a subscription usage limit, an outage, a CLI failure), the run stops with status `paused`. Finished batches stay published. Finished extractions from the interrupted batch stay cached. No item is marked as failed. The next `update` continues with the remaining items and repeats no finished work. `status` shows `readyForProcessing` and the last `warning` for each source. The updater never switches to another provider.
 
-`retry` only changes the queue. Run `update` afterwards. Normal transient failures and missing captions retry after 24 hours. Members-only videos remain marked unavailable until explicitly retried. The updater does not use browser cookies or attempt to obtain restricted content. When YouTube blocks downloads (HTTP 429 or a sign-in check), sync stops for all sources; run it again later.
+`retry` only changes the queue. Run `update` afterwards. Normal transient failures and missing captions retry after 24 hours. Members-only videos remain marked unavailable until explicitly retried. The updater does not attempt to obtain restricted content. Transcripts come from manual English subtitles when a video has them, otherwise from the original-language automatic captions (`en-orig`). The updater never requests the plain `en` automatic track: YouTube serves it as a machine translation and rate-limits translated tracks with HTTP 429.
 
-`--root PATH` selects another knowledge directory. `--no-commit` suppresses the automatic content commits. `--force` includes a disabled source in a manual run. There is no automatic archive expansion: older uploads excluded during bootstrap remain excluded, and increasing `bootstrapItems` after initialization does not select them. Use `backfill` for that.
+### YouTube rate limits
+
+Sync is paced for an unattended scheduler:
+
+- Every yt-dlp call uses `--sleep-requests` and `--sleep-subtitles`.
+- The wait between two videos is `downloadDelaySeconds`, varied between 50% and 150% so requests do not arrive at a fixed rhythm.
+- One run fetches at most `maxFetchesPerRun` transcripts for each source. The rest wait for the next run.
+- A call that gets HTTP 429 is retried `rateLimitRetries` times. The waits are `rateLimitBackoffSeconds`, then double that, each varied by ±25%.
+
+When the retries run out, or YouTube asks to "Sign in to confirm you're not a bot", sync stops for all sources with status `rate-limited`. This is a normal state, not a failure:
+
+- The video stays `pending`. It is not marked failed and gets no 24-hour retry time.
+- `.runtime/fetch-block.json` records the block and its end, `rateLimitCooldownHours` later. Until then, `sync` and `due` send no request to YouTube for any source. `status` prints the block on its first line.
+- The source stays due, so the first scheduled run after the cooldown continues where the last one stopped. A clean sync removes the block file.
+- `--force` ignores the cooldown for a manual run.
+
+A sign-in check does not clear by waiting a few minutes, so it is not retried within the run. If sign-in checks continue after the cooldown, give yt-dlp the cookies of a browser that is signed in to YouTube. Cookies are off by default. Turn them on with one of:
+
+- `"cookiesFromBrowser": "brave"` in `settings.json`, or the environment variable `CW_COOKIES_FROM_BROWSER=brave` for one run. The value is passed to `yt-dlp --cookies-from-browser`, so `chrome:Profile 1` also works.
+- `"cookiesFile": "/path/cookies.txt"` in `settings.json`, or `CW_COOKIES_FILE`, for a Netscape cookies file (`yt-dlp --cookies`).
+
+The environment variables override `settings.json`. Cookies tie requests to that YouTube account. Use an account you accept that risk for. On macOS, reading browser cookies can show a Keychain prompt, which an unattended LaunchAgent cannot answer. For the schedule, a cookies file is more reliable.
+
+`--root PATH` selects another knowledge directory. `--no-commit` suppresses the automatic content commits. `--force` includes a disabled source in a manual run and ignores a YouTube cooldown. There is no automatic archive expansion: older uploads excluded during bootstrap remain excluded, and increasing `bootstrapItems` after initialization does not select them. Use `backfill` for that.
 
 ## Schedule
 
@@ -56,13 +79,20 @@ node src/cli.mjs schedule remove
 
 The scheduled job never calls the model. It syncs transcripts and writes due reports, so new items wait in the queue until someone runs `update` and agrees. The job runs while this macOS account is logged in. A sleeping or powered-off Mac cannot sync; the next invocation checks elapsed time. Logs are in `.runtime/scheduler.log` and `.runtime/scheduler.error.log`. To pause one source, set its `enabled` field to `false`. To pause all, remove the schedule. Knowledge is retained.
 
-`settings.json` controls the knowledge path, models, batch size, input size, and download delay. Extraction and concept synthesis use Sonnet. Independent novelty comparison uses Opus with high reasoning effort, with topic names withheld from that comparison. The existing authenticated Claude CLI supplies model access. Defaults:
+`settings.json` controls the knowledge path, models, batch size, input size, and YouTube pacing. Extraction and concept synthesis use Sonnet. Independent novelty comparison uses Opus with high reasoning effort, with topic names withheld from that comparison. The existing authenticated Claude CLI supplies model access. Defaults:
 
 | Setting | Default |
 |---|---:|
 | `batchSize`: items per publish-and-commit batch | 5 |
 | `maxPromptChars`: model input | 150,000 characters |
-| `downloadDelaySeconds` | 5 |
+| `downloadDelaySeconds`: wait between two videos, ±50% | 5 |
+| `maxFetchesPerRun`: transcripts fetched per source per run | 25 |
+| `sleepRequestsSeconds`: yt-dlp `--sleep-requests` | 1 |
+| `sleepSubtitlesSeconds`: yt-dlp `--sleep-subtitles` | 3 |
+| `rateLimitRetries`: retries of a call that gets HTTP 429 | 2 |
+| `rateLimitBackoffSeconds`: first retry wait, doubled each time | 60 |
+| `rateLimitCooldownHours`: pause for all sources after a block | 6 |
+| `cookiesFromBrowser` / `cookiesFile`: optional yt-dlp cookies | off |
 | `bootstrapItems` (per source): initial scope | 5 newest long-form uploads |
 
 ## Folder layout

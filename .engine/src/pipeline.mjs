@@ -23,7 +23,18 @@ export function refreshRoot(root) {
   })].join('\n'));
 }
 
-const FETCH_BLOCKED = /429|Sign in to confirm/i;
+const FETCH_BLOCKED = /HTTP Error 429|Too Many Requests|Sign in to confirm/i;
+const isBlocked = error => error.code === 'RATE_LIMITED' || FETCH_BLOCKED.test(error.message || '');
+export const FETCH_RUN_DEFAULTS = { maxFetchesPerRun: 25, rateLimitCooldownHours: 6 };
+const runSetting = (settings, key) => settings[key] ?? FETCH_RUN_DEFAULTS[key];
+// The provider block is shared by all sources: YouTube rate-limits the machine, not one channel.
+const blockFile = settings => settings.runtimeDir ? path.join(settings.runtimeDir, 'fetch-block.json') : null;
+export function activeFetchBlock(settings, now = iso()) {
+  const file = blockFile(settings), block = file && readJson(file);
+  return block && block.until > now ? block : null;
+}
+// Spreads requests so they do not arrive at a fixed rhythm: 50% to 150% of the configured delay.
+export const jitter = (ms, random = Math.random) => Math.round(ms * (0.5 + random()));
 const transcriptFile = (dir, id) => path.join(dir, '.pipeline/transcripts', `${id}.json`);
 const load = dir => ({ config: sourceConfig(dir), stateFile: path.join(dir, '.pipeline/state.json'), state: readJson(path.join(dir, '.pipeline/state.json'), { items: {} }), knowledge: readJson(path.join(dir, '.pipeline/knowledge.json'), emptyKnowledge()) });
 const deferItem = (v, error, status, now) => Object.assign(v, { status, reason: error.message.slice(0, 1600), attemptedAt: now, retryAt: new Date(Date.parse(now) + 86400000).toISOString() });
@@ -44,7 +55,9 @@ function publishState(dir, knowledge, state, config, deps, report = null) {
   return reportAdded;
 }
 
-// Makes no model calls: discovers the catalog and fetches a transcript for every queued item.
+// Makes no model calls: discovers the catalog and fetches transcripts for queued items, at most
+// maxFetchesPerRun per run. When YouTube rate-limits or bot-checks the machine, the items stay pending,
+// a shared cooldown is recorded in the runtime folder, and later runs skip YouTube until it ends.
 export async function syncSource(dir, settings, options = {}, deps = {}) {
   recover(dir);
   const { config, stateFile, state, knowledge } = load(dir), adapter = adapterFor(config);
@@ -52,32 +65,61 @@ export async function syncSource(dir, settings, options = {}, deps = {}) {
   if (!config.enabled && !options.force) return { slug: config.slug, status: 'disabled' };
   const due = !state.lastAttemptAt || Date.parse(now) - Date.parse(state.lastAttemptAt) >= config.ingestEveryHours * 3600000;
   if (options.dueOnly && !due) return { slug: config.slug, status: 'not-due', fetched: 0, ready: readyItems(dir, state, knowledge, now).length };
+  const cooling = activeFetchBlock(settings, now);
+  if (cooling && !options.force) {
+    // lastAttemptAt is not changed, so the source stays due and the first run after the cooldown syncs it.
+    return { slug: config.slug, status: 'rate-limited', fetched: 0, ready: readyItems(dir, state, knowledge, now).length, waiting: pendingItems(state, knowledge, now).filter(v => !fs.existsSync(transcriptFile(dir, v.id))).length, until: cooling.until, error: `YouTube ${cooling.kind} since ${cooling.at}; fetching resumes after ${cooling.until}`, haltAll: true };
+  }
   for (const v of Object.values(state.items)) if (v.status === 'failed' && adapter.classifyFailure({ message: v.reason || '' }) === 'unavailable') v.status = 'unavailable';
+  const previousAttempt = state.lastAttemptAt;
   state.lastAttemptAt = now; writeJson(stateFile, state);
-  let fetched = 0, failure = null;
+  const cap = runSetting(settings, 'maxFetchesPerRun'), pause = deps.sleep || sleep;
+  let fetched = 0, attempts = 0, failure = null, blocked = null, waiting = 0;
   try {
-    const catalog = await (deps.discover || adapter.discover)(config);
+    const catalog = await (deps.discover || adapter.discover)(config, undefined, settings);
     if (state.identity && state.identity !== catalog.identity) throw new Error('Source identity changed; refusing to mix sources');
     state.identity = catalog.identity;
     registerDiscovery(state, catalog.items, config, now); writeJson(stateFile, state);
-    for (const v of pendingItems(state, knowledge, now).filter(v => !fs.existsSync(transcriptFile(dir, v.id)))) {
+    const queue = pendingItems(state, knowledge, now).filter(v => !fs.existsSync(transcriptFile(dir, v.id)));
+    for (const v of queue) {
+      if (attempts >= cap) { log(`${config.slug}: reached maxFetchesPerRun (${cap}); the rest wait for the next run`); break; }
+      if (attempts && settings.downloadDelaySeconds > 0) await pause(jitter(settings.downloadDelaySeconds * 1000));
+      attempts++;
       log(`${config.slug}: fetching ${v.id} ${v.title}`);
       try {
-        await (deps.fetch || adapter.fetchItem)(dir, v, config);
+        await (deps.fetch || adapter.fetchItem)(dir, v, config, settings);
         fetched++; v.status = 'pending'; delete v.reason; delete v.retryAt;
       } catch (error) {
-        if (FETCH_BLOCKED.test(error.message)) throw error;
+        // A rate limit says nothing about this video: leave it pending and stop asking YouTube.
+        if (isBlocked(error)) { blocked = error; break; }
         deferItem(v, error, adapter.classifyFailure(error), now);
         log(`Deferred: ${v.reason}`);
       }
       writeJson(stateFile, state);
-      if (!deps.fetch) await sleep(settings.downloadDelaySeconds * 1000);
     }
+    waiting = queue.filter(v => !fs.existsSync(transcriptFile(dir, v.id)) && v.status === 'pending').length;
     state.lastSuccessAt = iso(); delete state.lastError;
-  } catch (error) { failure = error; state.lastError = error.message; log(`${config.slug}: sync stopped: ${error.message}`); }
+  } catch (error) {
+    if (isBlocked(error)) blocked = error;
+    else { failure = error; state.lastError = error.message; log(`${config.slug}: sync stopped: ${error.message}`); }
+  }
+  const file = blockFile(settings);
+  if (blocked) {
+    const kind = adapter.blockKind?.(blocked.message) || 'rate-limited';
+    const until = new Date(Date.parse(now) + runSetting(settings, 'rateLimitCooldownHours') * 3600000).toISOString();
+    if (file) writeJson(file, { kind, at: now, until, source: config.slug, reason: blocked.message.slice(0, 600) });
+    state.fetchBlocked = { kind, at: now, until };
+    // Keep the source due, so the first scheduled run after the cooldown fetches the rest.
+    if (previousAttempt) state.lastAttemptAt = previousAttempt; else delete state.lastAttemptAt;
+    log(`${config.slug}: YouTube ${kind}; ${fetched} fetched, queued items stay pending until ${until}`);
+  } else {
+    delete state.fetchBlocked;
+    if (file && !failure && attempts) fs.rmSync(file, { force: true });
+  }
   publishState(dir, knowledge, state, config, deps);
   if (options.commit !== false) await commitSource(dir, `Sync ${config.slug} sources`);
-  return { slug: config.slug, status: failure ? 'sync-failed' : 'synced', fetched, ready: readyItems(dir, state, knowledge, now).length, error: failure?.message, haltAll: !!failure && FETCH_BLOCKED.test(failure.message) };
+  const status = blocked ? 'rate-limited' : failure ? 'sync-failed' : 'synced';
+  return { slug: config.slug, status, fetched, waiting, ready: readyItems(dir, state, knowledge, now).length, until: state.fetchBlocked?.until, error: blocked ? `YouTube ${state.fetchBlocked.kind}: ${blocked.message.slice(0, 300)}` : failure?.message, haltAll: !!blocked };
 }
 
 // Model work. Each batch is extracted, synthesized, published, and committed before the next one starts,

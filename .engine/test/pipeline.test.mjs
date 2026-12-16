@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runSource, syncSource, processSource, validateSource } from '../src/pipeline.mjs';
+import { runSource, syncSource, processSource, validateSource, activeFetchBlock, jitter } from '../src/pipeline.mjs';
 import { readJson, writeJson, write, publish, recover, lock } from '../src/storage.mjs';
 import { addReport } from '../src/render.mjs';
 import { emptyKnowledge } from '../src/knowledge.mjs';
@@ -92,4 +92,69 @@ test('a model cutoff pauses the run, keeps finished batches, and the next run co
   assert.equal(extractions, 5, 'each item is extracted one time across both runs');
   assert.equal(readJson(path.join(dir, '.pipeline/state.json')).runWarning, undefined);
   assert.equal(validateSource(dir).episodes, 5);
+});
+
+const ids = n => Array.from({ length: n }, (_, i) => String.fromCharCode(97 + i).repeat(11));
+const rateLimitedAfter = (deps, okCount, message = "ERROR: Unable to download video subtitles for 'en-orig': HTTP Error 429: Too Many Requests") => {
+  let n = 0;
+  return { ...deps, fetch: async (dir, v, ...rest) => { if (n++ >= okCount) throw Object.assign(new Error(message), { code: 'RATE_LIMITED' }); return deps.fetch(dir, v, ...rest); } };
+};
+test('a rate limit keeps queued items pending, records a shared cooldown, and the next run after it continues', async t => {
+  const { dir, settings, config } = setup(t), log = () => {};
+  writeJson(path.join(dir, 'source.json'), { ...config, bootstrapItems: 4 });
+  const base = fixtureDeps(ids(4), fakeAsk);
+  const first = await syncSource(dir, settings, { commit: false, log, now: '2026-12-16T10:00:00.000Z' }, rateLimitedAfter(base, 1));
+  assert.deepEqual([first.status, first.fetched, first.waiting, first.haltAll], ['rate-limited', 1, 3, true]);
+  assert.equal(first.until, '2026-12-16T16:00:00.000Z', 'default cooldown is 6 hours');
+  const state = readJson(path.join(dir, '.pipeline/state.json'));
+  assert.deepEqual(Object.values(state.items).map(v => v.status), ['pending', 'pending', 'pending', 'pending'], 'no item is marked failed');
+  assert(Object.values(state.items).every(v => !v.retryAt && !v.reason));
+  assert.equal(state.lastError, undefined);
+  assert.equal(activeFetchBlock(settings, '2026-12-16T11:00:00.000Z').kind, 'rate-limited');
+  let fetches = 0;
+  const counting = { ...base, discover: async (...a) => { fetches++; return base.discover(...a); }, fetch: async (...a) => { fetches++; return base.fetch(...a); } };
+  const during = await syncSource(dir, settings, { commit: false, log, dueOnly: true, now: '2026-12-16T12:00:00.000Z' }, counting);
+  assert.deepEqual([during.status, fetches], ['rate-limited', 0], 'no request reaches YouTube during the cooldown');
+  const after = await syncSource(dir, settings, { commit: false, log, dueOnly: true, now: '2026-12-16T16:00:01.000Z' }, counting);
+  assert.deepEqual([after.status, after.fetched, after.ready, after.waiting], ['synced', 3, 4, 0], 'the source stayed due and resumes after the cooldown');
+  assert.equal(activeFetchBlock(settings, '2026-12-16T16:00:02.000Z'), null);
+  assert.equal(fs.existsSync(path.join(settings.runtimeDir, 'fetch-block.json')), false, 'a clean sync clears the block');
+});
+test('the cooldown applies to every source, and --force ignores it', async t => {
+  const { root, dir, settings, config } = setup(t), log = () => {};
+  const other = path.join(root, 'other');
+  writeJson(path.join(other, 'source.json'), { ...config, slug: 'other', url: 'https://www.youtube.com/@other' });
+  await syncSource(dir, settings, { commit: false, log, now: '2026-12-16T10:00:00.000Z' }, rateLimitedAfter(fixtureDeps(ids(2), fakeAsk), 0));
+  const blocked = await syncSource(other, settings, { commit: false, log, now: '2026-12-16T10:05:00.000Z' }, fixtureDeps(ids(2), fakeAsk));
+  assert.equal(blocked.status, 'rate-limited');
+  const forced = await syncSource(other, settings, { commit: false, log, force: true, now: '2026-12-16T10:06:00.000Z' }, fixtureDeps(ids(2), fakeAsk));
+  assert.deepEqual([forced.status, forced.fetched], ['synced', 2]);
+});
+test('a bot check or a rate-limited discovery is a rate-limited state, not a failed sync', async t => {
+  const { dir, settings } = setup(t), log = () => {};
+  const base = fixtureDeps(ids(2), fakeAsk);
+  const bot = await syncSource(dir, settings, { commit: false, log, now: '2026-12-16T10:00:00.000Z' }, rateLimitedAfter(base, 0, 'ERROR: [youtube] x: Sign in to confirm you’re not a bot.'));
+  assert.deepEqual([bot.status, readJson(path.join(settings.runtimeDir, 'fetch-block.json')).kind], ['rate-limited', 'bot-check']);
+  fs.rmSync(path.join(settings.runtimeDir, 'fetch-block.json'));
+  const disc = await syncSource(dir, settings, { commit: false, log, now: '2026-12-17T10:00:00.000Z' }, { ...base, discover: async () => { throw new Error('yt-dlp exited 1: ERROR: HTTP Error 429: Too Many Requests'); } });
+  assert.deepEqual([disc.status, disc.haltAll], ['rate-limited', true]);
+  assert.equal(readJson(path.join(dir, '.pipeline/state.json')).lastError, undefined);
+});
+test('a run fetches at most maxFetchesPerRun transcripts and leaves the rest for the next run', async t => {
+  const { dir, settings, config } = setup(t), log = () => {};
+  writeJson(path.join(dir, 'source.json'), { ...config, bootstrapItems: 5 });
+  const s = { ...settings, maxFetchesPerRun: 2 };
+  const first = await syncSource(dir, s, { commit: false, log, now: '2026-12-16T10:00:00.000Z' }, fixtureDeps(ids(5), fakeAsk));
+  assert.deepEqual([first.status, first.fetched, first.waiting, first.ready], ['synced', 2, 3, 2]);
+  const second = await syncSource(dir, s, { commit: false, log, now: '2026-12-17T10:00:00.000Z' }, fixtureDeps(ids(5), fakeAsk));
+  assert.deepEqual([second.fetched, second.waiting, second.ready], [2, 1, 4]);
+});
+test('the delay between fetches is jittered between 50% and 150% and is not spent before the first fetch', async t => {
+  assert.deepEqual([jitter(1000, () => 0), jitter(1000, () => 0.5), jitter(1000, () => 0.999)], [500, 1000, 1499]);
+  const { dir, settings, config } = setup(t), waits = [];
+  writeJson(path.join(dir, 'source.json'), { ...config, bootstrapItems: 3 });
+  const r = await syncSource(dir, { ...settings, downloadDelaySeconds: 2 }, { commit: false, log: () => {} }, { ...fixtureDeps(ids(3), fakeAsk), sleep: async ms => { waits.push(ms); } });
+  assert.equal(r.fetched, 3);
+  assert.equal(waits.length, 2);
+  assert(waits.every(ms => ms >= 1000 && ms <= 3000));
 });
