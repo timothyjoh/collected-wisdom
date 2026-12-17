@@ -12,5 +12,10 @@
   "rateLimitBackoffSeconds": 60,
   "rateLimitCooldownHours": 6,
   "cookiesFromBrowser": null,
-  "cookiesFile": null
+  "cookiesFile": null,
+  "scheduledProcessing": {
+    "enabled": true,
+    "dailySpendCapUsd": 10,
+    "maxItemsPerRun": 10
+  }
 }

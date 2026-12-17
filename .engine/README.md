@@ -27,7 +27,7 @@ node src/cli.mjs update --yes            # sync, then process without asking
 node src/cli.mjs update my-source        # one source
 node src/cli.mjs update --limit 10       # process at most ten queued items in total
 node src/cli.mjs report                  # make a local report now; no model calls
-node src/cli.mjs due                     # scheduled sync and reports; no model calls
+node src/cli.mjs due                     # scheduled job: sync, process within the guards, reports
 node src/cli.mjs retry my-source         # requeue failed or inaccessible selections
 node src/cli.mjs retry my-source VIDEO_ID       # retry one selected item
 ```
@@ -81,7 +81,21 @@ node src/cli.mjs schedule status
 node src/cli.mjs schedule remove
 ```
 
-The scheduled job never calls the model. It syncs transcripts and writes due reports, so new items wait in the queue until someone runs `update` and agrees. The job runs while this macOS account is logged in. A sleeping or powered-off Mac cannot sync; the next invocation checks elapsed time. Logs are in `.runtime/scheduler.log` and `.runtime/scheduler.error.log`. To pause one source, set its `enabled` field to `false`. To pause all, remove the schedule. Knowledge is retained.
+The scheduled job syncs transcripts, then processes the items that are ready with the same pipeline as `update --yes`, then writes due reports. It needs no agreement. Four guards limit the model work. Set them in `settings.json` under `scheduledProcessing`:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `enabled` | `true` | Set to `false` to stop scheduled processing. The job then only syncs and writes reports, and items wait for a manual `update`. |
+| `dailySpendCapUsd` | `10` | Dollars of model spend for each local calendar day. When the day's spend reaches the cap, the job makes no more model calls until the next day. |
+| `maxItemsPerRun` | `10` | Items processed in one scheduled run, for all sources together. The next hourly run takes the rest. |
+
+The fourth guard is the updater lock, `.collected-wisdom.lock` in the data root. Every command that writes takes it, so a scheduled run and a manual `update` never overlap. The second one stops with `Another updater is running (PID N)`.
+
+Spend comes from the `total_cost_usd` figure that the Claude CLI returns for each call. `.runtime/spend.json` records it by day for all model calls, manual updates included, so a manual update also uses the day's budget. The cap is checked before each model call. A run that reaches the cap stops like a usage limit: finished batches stay published, finished extractions stay cached, and the next day continues. One call can take the spend a little over the cap. Processing costs about \$0.28 to \$0.46 for each item, so the defaults allow about 20 to 35 items a day.
+
+Each scheduled run writes its result to `.runtime/scheduled-processing.json` and one summary line to `.runtime/scheduler.log`: the status (`ok`, `cap-reached`, `disabled`, `nothing-ready`, `paused`, or `partial`), the items processed, the spend of the run and of the day. `status` prints the day's spend and the last scheduled run on its first line.
+
+The job runs while this macOS account is logged in. A sleeping or powered-off Mac cannot sync; the next invocation checks elapsed time. Logs are in `.runtime/scheduler.log` and `.runtime/scheduler.error.log`. To pause one source, set its `enabled` field to `false`. To pause all, remove the schedule. Knowledge is retained.
 
 `settings.json` controls the knowledge path, models, batch size, input size, and YouTube pacing. Extraction and concept synthesis use Sonnet. Independent novelty comparison uses Opus with high reasoning effort, with topic names withheld from that comparison. The existing authenticated Claude CLI supplies model access. Defaults:
 

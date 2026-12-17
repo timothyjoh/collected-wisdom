@@ -152,8 +152,10 @@ node .engine/src/cli.mjs schedule status
 node .engine/src/cli.mjs schedule remove
 ```
 
-The scheduled job never calls the model. New items wait in the queue until you run
-`update` and approve them. On Linux, add a cron entry that runs
+The scheduled job syncs new transcripts and processes them with the model, at most 10 items
+a run and \$10 of model spend a day, and never overlaps a manual `update`. Set these guards,
+or turn scheduled processing off, in `.engine/settings.json` under `scheduledProcessing`;
+`.engine/README.md` explains them. On Linux, add a cron entry that runs
 `node /path/to/collected-wisdom/.engine/src/cli.mjs due` every hour. Run the schedule on one
 machine only.
 
