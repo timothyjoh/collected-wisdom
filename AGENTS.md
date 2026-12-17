@@ -102,9 +102,11 @@ Requires Node 24+, Git, yt-dlp, and an authenticated Claude CLI.
 An update has two steps. Only the second step uses the model.
 
 1. Sync. The updater discovers new items and fetches their transcripts. This step makes
-   no model calls and needs no agreement. `sync` and the scheduled `due` do only this step.
+   no model calls and needs no agreement. `sync` does only this step.
 2. Process. Each queued item goes to a model call for extraction, and each batch of items
-   goes to synthesis and comparison calls. This step needs the user's agreement.
+   goes to synthesis and comparison calls. A manual `update` needs the user's agreement for
+   this step. The scheduled `due` job does it without asking, within the guards in
+   `.engine/settings.json` `scheduledProcessing`: at most 10 items a run and \$10 a day.
 
 ```sh
 node .engine/src/cli.mjs status                 # queue size for each source
@@ -155,8 +157,8 @@ node .engine/src/cli.mjs schedule install
 node .engine/src/cli.mjs schedule status
 ```
 
-The macOS scheduler checks hourly while logged in and awake. It syncs transcripts and
-writes reports but never calls the model; source settings determine when each is due. Reinstall it after cloning or moving
+The macOS scheduler checks hourly while logged in and awake. It syncs transcripts,
+processes ready items within the `scheduledProcessing` guards, and writes reports; source settings determine when each is due. Reinstall it after cloning or moving
 the repo. Logs live in ignored `.engine/.runtime/`.
 Keep scheduled ingestion on one machine. Git sync carries code, configuration,
 knowledge, and per-source processing history; authenticate Claude on each machine.

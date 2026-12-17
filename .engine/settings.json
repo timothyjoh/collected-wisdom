@@ -4,5 +4,18 @@
   "comparisonModel": "opus",
   "batchSize": 5,
   "maxPromptChars": 150000,
-  "downloadDelaySeconds": 5
+  "downloadDelaySeconds": 5,
+  "maxFetchesPerRun": 25,
+  "sleepRequestsSeconds": 1,
+  "sleepSubtitlesSeconds": 3,
+  "rateLimitRetries": 2,
+  "rateLimitBackoffSeconds": 60,
+  "rateLimitCooldownHours": 6,
+  "cookiesFromBrowser": null,
+  "cookiesFile": null,
+  "scheduledProcessing": {
+    "enabled": true,
+    "dailySpendCapUsd": 10,
+    "maxItemsPerRun": 10
+  }
 }
